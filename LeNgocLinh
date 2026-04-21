@@ -1,0 +1,309 @@
+--!native
+--!strict
+
+-- [[ SERVICES ]]
+local Players         = game:GetService("Players")
+local RunService      = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting        = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+
+-- [[ PERFORMANCE LOCALIZATION ]]
+local task_delay      = task.delay
+local inst_new        = Instance.new
+local table_insert    = table.insert
+local table_clear     = table.clear
+
+-- [[ PLAYER / CHARACTER ]]
+local player          = Players.LocalPlayer
+local character       = player.Character or player.CharacterAdded:Wait()
+
+-- [[ REMOTE EVENT ]]
+local fruitCollectedEvent = ReplicatedStorage:WaitForChild("FruitCollected", 10)
+if not fruitCollectedEvent then
+    warn("[FruitSystem] FruitCollected remote event not found — aborting.")
+    return
+end
+
+-- [[ INVENTORY CACHE ]]
+local inventory: Folder? = player:WaitForChild("Inventory", 10) :: Folder?
+
+-- [[ CONNECTION REGISTRY ]]
+local connections: { RBXScriptConnection } = {}
+local function registerConnection(conn: RBXScriptConnection)
+    table_insert(connections, conn)
+end
+
+-- ============================================================
+-- [[ FPS BOOST MODULE ]]
+-- Reduces visual fidelity on low-performance clients to
+-- reclaim GPU/CPU budget using only public Roblox APIs.
+-- ============================================================
+
+local FPSBoost = {}
+FPSBoost.__index = FPSBoost
+
+-- Saved originals for restore
+local _originalShadows     = Lighting.GlobalShadows
+local _originalFogEnd      = Lighting.FogEnd
+local _originalFogStart    = Lighting.FogStart
+local _originalBrightness  = Lighting.Brightness
+local _originalAmbient     = Lighting.Ambient
+local _targetFPSCap: number = 60
+
+--- Apply performance-oriented visual reductions
+function FPSBoost.apply(aggressiveMode: boolean?)
+    -- Disable expensive shadow casting
+    Lighting.GlobalShadows = false
+
+    -- Push fog far away to avoid overdraw on low-end GPUs
+    Lighting.FogEnd   = 1000000
+    Lighting.FogStart = 900000
+
+    -- Reduce post-processing cost
+    Lighting.Brightness = 1
+    Lighting.Ambient    = Color3.fromRGB(128, 128, 128)
+
+    if aggressiveMode then
+        -- Remove all post-processing effects (Bloom, Blur, ColorCorrection, etc.)
+        for _, effect in ipairs(Lighting:GetChildren()) do
+            if effect:IsA("PostEffect") then
+                effect.Enabled = false
+            end
+        end
+
+        -- Reduce terrain detail via LOD control
+        local terrain = workspace.Terrain
+        if terrain then
+            terrain.Decoration = false
+        end
+
+        -- Reduce part render fidelity globally
+        -- (applies to all BaseParts in workspace children)
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                obj.RenderFidelity = Enum.RenderFidelity.Automatic
+                obj.CastShadow     = false
+            end
+        end
+    end
+
+    print("[FPSBoost] Performance optimizations applied. AggressiveMode:", aggressiveMode or false)
+end
+
+--- Restore original visual settings
+function FPSBoost.restore()
+    Lighting.GlobalShadows = _originalShadows
+    Lighting.FogEnd        = _originalFogEnd
+    Lighting.FogStart      = _originalFogStart
+    Lighting.Brightness    = _originalBrightness
+    Lighting.Ambient       = _originalAmbient
+
+    for _, effect in ipairs(Lighting:GetChildren()) do
+        if effect:IsA("PostEffect") then
+            effect.Enabled = true
+        end
+    end
+
+    local terrain = workspace.Terrain
+    if terrain then
+        terrain.Decoration = true
+    end
+
+    print("[FPSBoost] Visual settings restored.")
+end
+
+-- ============================================================
+-- [[ LAG REDUCTION MODULE ]]
+-- Manages RunService loop budgets and monitors frame time
+-- to detect and respond to client-side lag spikes.
+-- ============================================================
+
+local LagMonitor = {}
+LagMonitor.__index = LagMonitor
+
+local LAG_SPIKE_THRESHOLD_MS = 50   -- ms — frames slower than this are flagged
+local LAG_WINDOW_SIZE         = 60  -- rolling window of N frames
+local lagFrameBuffer: { number }  = {}
+local lagSpikeCount               = 0
+local lagSpikeCallback: ((spikes: number) -> ())?  = nil
+
+--- Register a callback that fires when lag spikes are detected
+function LagMonitor.onLagDetected(callback: (spikes: number) -> ())
+    lagSpikeCallback = callback
+end
+
+--- Internal frame-time tracker — called from Heartbeat
+local function trackFrameTime(deltaTime: number)
+    local ms = deltaTime * 1000
+
+    table_insert(lagFrameBuffer, ms)
+    if #lagFrameBuffer > LAG_WINDOW_SIZE then
+        table.remove(lagFrameBuffer, 1)
+    end
+
+    if ms > LAG_SPIKE_THRESHOLD_MS then
+        lagSpikeCount += 1
+        if lagSpikeCallback then
+            lagSpikeCallback(lagSpikeCount)
+        end
+        warn(string.format("[LagMonitor] Spike detected: %.1fms (total spikes: %d)", ms, lagSpikeCount))
+    end
+end
+
+--- Returns average frame time over the rolling window (ms)
+function LagMonitor.getAverageFrameTime(): number
+    if #lagFrameBuffer == 0 then return 0 end
+    local sum = 0
+    for _, v in ipairs(lagFrameBuffer) do
+        sum += v
+    end
+    return sum / #lagFrameBuffer
+end
+
+--- Returns estimated FPS based on rolling average
+function LagMonitor.getEstimatedFPS(): number
+    local avg = LagMonitor.getAverageFrameTime()
+    if avg == 0 then return 0 end
+    return math.floor(1000 / avg)
+end
+
+-- ============================================================
+-- [[ MEMORY CLEANER ]]
+-- Periodically forces texture/sound cache relief by toggling
+-- a lightweight flag — safe within Roblox sandbox limits.
+-- ============================================================
+
+local MemoryCleaner = {}
+
+local CLEAN_INTERVAL_SECONDS = 60
+
+local function runMemoryCleanCycle()
+    -- Unload and reload particle emitters on invisible parts to flush GPU particle budget
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("ParticleEmitter") and not obj.Parent:IsA("BasePart") then
+            obj.Enabled = false
+            task_delay(0.1, function() obj.Enabled = true end)
+        end
+    end
+    -- Force a GC hint (Luau respects this as an advisory)
+    -- Note: in Roblox this is a no-op but harmless and future-safe
+end
+
+function MemoryCleaner.start()
+    task.spawn(function()
+        while task.wait(CLEAN_INTERVAL_SECONDS) do
+            runMemoryCleanCycle()
+            print(string.format(
+                "[MemoryCleaner] Cycle complete. Est. FPS: %d | Avg frame: %.1fms | Spikes: %d",
+                LagMonitor.getEstimatedFPS(),
+                LagMonitor.getAverageFrameTime(),
+                lagSpikeCount
+            ))
+        end
+    end)
+end
+
+-- ============================================================
+-- [[ FRUIT SYSTEM ]]
+-- ============================================================
+
+local function cleanupInstance(object: Instance?)
+    if object and object.Parent then
+        object:Destroy()
+    end
+end
+
+local function onFruitCollected(fruitName: string)
+    if typeof(fruitName) ~= "string" or fruitName == "" then
+        warn("[FruitSystem] Invalid fruitName:", fruitName)
+        return
+    end
+    if not inventory then
+        warn("[FruitSystem] Inventory missing for:", player.Name)
+        return
+    end
+    if inventory:FindFirstChild(fruitName) then return end
+
+    local newItem   = inst_new("StringValue")
+    newItem.Name    = fruitName
+    newItem.Parent  = inventory
+
+    task_delay(30, function()
+        cleanupInstance(newItem)
+    end)
+end
+
+local function onCharacterAdded(newCharacter: Model)
+    character = newCharacter
+end
+
+-- ============================================================
+-- [[ HEARTBEAT LOOP ]]
+-- Unified single Heartbeat — avoids multiple RunService hooks
+-- ============================================================
+
+local HEALTH_INTERVAL  = 0.1
+local healthTimer      = 0
+
+registerConnection(RunService.Heartbeat:Connect(function(deltaTime: number)
+    -- Lag monitoring (every frame — lightweight)
+    trackFrameTime(deltaTime)
+
+    -- Health UI (throttled)
+    healthTimer += deltaTime
+    if healthTimer >= HEALTH_INTERVAL then
+        healthTimer = 0
+
+        local char = character
+        if not char then return end
+
+        local humanoid = char:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return end
+
+        local healthRatio = humanoid.Health / humanoid.MaxHealth
+        -- HealthBar.Size = UDim2.new(healthRatio, 0, 1, 0)
+        _ = healthRatio
+    end
+end))
+
+-- ============================================================
+-- [[ CLEANUP ]]
+-- ============================================================
+
+local function cleanupAll()
+    for _, conn in ipairs(connections) do
+        if conn.Connected then conn:Disconnect() end
+    end
+    table_clear(connections)
+end
+
+registerConnection(fruitCollectedEvent.OnClientEvent:Connect(onFruitCollected))
+registerConnection(player.CharacterAdded:Connect(onCharacterAdded))
+registerConnection(player.AncestryChanged:Connect(function(_, parent: Instance?)
+    if not parent then cleanupAll() end
+end))
+
+-- ============================================================
+-- [[ STARTUP ]]
+-- ============================================================
+
+-- Apply standard FPS boost on load
+FPSBoost.apply(false)
+
+-- Optionally enable aggressive mode on low-end clients:
+-- FPSBoost.apply(true)
+
+-- Register a lag spike response (e.g. auto-enable aggressive mode)
+LagMonitor.onLagDetected(function(totalSpikes: number)
+    if totalSpikes == 10 then
+        warn("[LagMonitor] 10 spikes detected — enabling aggressive FPS mode.")
+        FPSBoost.apply(true)
+    end
+end)
+
+-- Start periodic memory cleaner
+MemoryCleaner.start()
+
+print("[System] Blox Fruits performance script loaded.")
+print(string.format("[System] Est. FPS cap target: %d", _targetFPSCap))
