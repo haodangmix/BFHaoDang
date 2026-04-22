@@ -1,0 +1,151 @@
+--[[
+    ULTRA PERFORMANCE ENGINE - HYBRID VERSION
+    Optimized by Gemini (Combining Pointer Logic & Deep Rendering)
+]]
+
+--// SERVICES
+local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+
+--// SETTINGS
+local SETTINGS = {
+    Enabled = true,
+    MaxDistance = 600,      -- Object xa hơn mức này sẽ bị xử lý mạnh tay
+    BatchSize = 100,        -- Số lượng xử lý mỗi frame
+    WaitTime = 0.03,        -- Nghỉ giữa các đợt xử lý
+    GarbageLimit = 150000,  -- 150MB
+    FPS_Cap = 60
+}
+
+local LocalPlayer = Players.LocalPlayer
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+
+--// STATE & QUEUE
+local ObjectQueue = {}
+local QueuePointer = 1
+
+--// 1. SMART CLEANING (STATE-BASED OPTIMIZATION)
+local function SmartClean(obj)
+    -- Bảo vệ nhân vật người chơi
+    if not obj or not obj.Parent or obj:IsDescendantOf(Character) then return end
+
+    -- Tối ưu Part
+    if obj:IsA("BasePart") then
+        -- Chỉ set nếu giá trị hiện tại khác giá trị mong muốn (Tránh Signal Lag)
+        if obj.CastShadow ~= false then obj.CastShadow = false end
+        if obj.Material ~= Enum.Material.Plastic then obj.Material = Enum.Material.Plastic end
+        if obj.Reflectance ~= 0 then obj.Reflectance = 0 end
+        
+        -- Tối ưu Mesh & Physics (Từ Code 2)
+        if obj:IsA("MeshPart") then
+            if obj.RenderFidelity ~= Enum.RenderFidelity.Performance then
+                obj.RenderFidelity = Enum.RenderFidelity.Performance
+            end
+            if obj.CollisionFidelity ~= Enum.CollisionFidelity.Box then
+                obj.CollisionFidelity = Enum.CollisionFidelity.Box
+            end
+        end
+        
+    -- Tối ưu Hiệu ứng (Explosion, Particle, Trail...)
+    elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Fire") or obj:IsA("Smoke") then
+        if obj.Enabled ~= false then obj.Enabled = false end
+        
+    -- Tối ưu Decals & Textures
+    elseif obj:IsA("Decal") or obj:IsA("Texture") then
+        if obj.Transparency ~= 1 then obj.Transparency = 1 end
+        
+    -- Tối ưu UI & Khác
+    elseif obj:IsA("Explosion") then
+        obj.BlastPressure = 0
+        obj.BlastRadius = 0
+    elseif obj:IsA("Highlight") or obj:IsA("SelectionBox") then
+        if obj.Enabled ~= false then obj.Enabled = false end
+    end
+end
+
+--// 2. EFFICIENT QUEUE PROCESSING (POINTER LOGIC)
+task.spawn(function()
+    while true do
+        if not SETTINGS.Enabled then task.wait(1) continue end
+        
+        local processed = 0
+        while QueuePointer <= #ObjectQueue and processed < SETTINGS.BatchSize do
+            local obj = ObjectQueue[QueuePointer]
+            if obj then
+                SmartClean(obj)
+            end
+            
+            ObjectQueue[QueuePointer] = nil -- Giải phóng memory ngay lập tức
+            QueuePointer = QueuePointer + 1
+            processed = processed + 1
+        end
+        
+        -- Reset Table nếu queue đã trống để tránh chiếm dụng Ram dài hạn
+        if QueuePointer > #ObjectQueue and #ObjectQueue > 500 then
+            ObjectQueue = {}
+            QueuePointer = 1
+        end
+        
+        task.wait(SETTINGS.WaitTime)
+    end
+end)
+
+--// 3. ENGINE SETTINGS (DEEP OPTIMIZATION)
+local function HardcoreOptimize()
+    -- Lighting
+    Lighting.GlobalShadows = false
+    Lighting.FogEnd = 9e9
+    Lighting.Brightness = 1
+    
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("PostProcessEffect") or v:IsA("Atmosphere") or v:IsA("Clouds") then
+            v.Enabled = false
+        end
+    end
+
+    -- Rendering Settings (API Call)
+    local settings = settings().Rendering
+    pcall(function()
+        settings.QualityLevel = Enum.QualityLevel.Level01
+        settings.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level01
+    end)
+    
+    if setfpscap then pcall(setfpscap, SETTINGS.FPS_Cap) end
+end
+
+--// 4. INITIALIZE & LISTENERS
+local function Init()
+    HardcoreOptimize()
+    
+    -- Dùng GetDescendants (Nhanh hơn BFS tự viết)
+    local startObjects = workspace:GetDescendants()
+    for i = 1, #startObjects do
+        table.insert(ObjectQueue, startObjects[i])
+    end
+    
+    -- Lắng nghe object mới
+    workspace.DescendantAdded:Connect(function(obj)
+        if SETTINGS.Enabled then
+            table.insert(ObjectQueue, obj)
+        end
+    end)
+    
+    -- Garbage Collection mỗi 60s
+    task.spawn(function()
+        while task.wait(60) do
+            if collectgarbage("count") > SETTINGS.GarbageLimit then
+                collectgarbage("collect")
+            end
+        end
+    end)
+
+    StarterGui:SetCore("SendNotification", {
+        Title = "Hybrid Booster V4",
+        Text = "Pointer Queue & Box Physics Active",
+        Duration = 5
+    })
+end
+
+Init()
